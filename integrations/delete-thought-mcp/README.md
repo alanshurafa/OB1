@@ -163,6 +163,8 @@ Solution: The Table Editor caches results. Reload the page, or run `select id fr
 **Issue: `delete_thought refused: DELETE_TOMBSTONES is on but the tombstone_thought function is not installed`**
 Solution: Run [`schemas/thought-tombstones/schema.sql`](../../schemas/thought-tombstones/schema.sql) in the SQL Editor, or unset `DELETE_TOMBSTONES` to go back to the plain hard delete. If you just installed the schema, the API's schema cache may be stale: run `NOTIFY pgrst, 'reload schema';` and try again. Nothing is deleted while this message appears.
 
+**Security note:** Access keys are compared in constant time (`crypto.subtle.timingSafeEqual`), and an unset or empty `MCP_ACCESS_KEY` rejects every request.
+
 ## Attribution
 
 Adapted from a multi-participant capture design used across live Claude / ChatGPT / Codex sessions. Released as a standalone integration so any Open Brain user can opt in without modifying the core server.
