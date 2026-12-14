@@ -62,10 +62,15 @@ type ThoughtRow = {
   rank?: number;
 };
 
+// schemas/enhanced-thoughts returns { id, fingerprint, matched_via }; older
+// copies returned { thought_id, action, content_fingerprint }. Accept both.
 type UpsertThoughtResult = {
-  thought_id: string;
-  action: string;
-  content_fingerprint: string;
+  thought_id?: string;
+  id?: string;
+  action?: string;
+  matched_via?: string | null;
+  content_fingerprint?: string;
+  fingerprint?: string;
 };
 
 // ── Helpers ───────────────────────────────────────────────────────────────
@@ -89,33 +94,73 @@ function truncateContent(content: string, maxLen: number): string {
   return content.slice(0, maxLen) + "...";
 }
 
-type SourceInfo = { source_type: unknown; metadata: unknown };
+type SourceInfo = {
+  source_type: unknown;
+  sensitivity_tier: unknown;
+  metadata: unknown;
+};
 
 /**
- * For RPCs that do not return the `source_type` column (match_thoughts,
- * get_thought_connections): read it by id so the fence decides from the
- * column. A row this lookup does not return, or a failed lookup, leaves the
- * source unknown, and an unknown source is fenced, never returned bare.
+ * True when a row is restricted by its column or by a
+ * `metadata.sensitivity_tier` copy (the same rule search_thoughts_text
+ * applies server-side).
  */
-async function lookupSources(ids: unknown[]): Promise<Map<string, SourceInfo>> {
+function isRestricted(tier: unknown, metadata: unknown): boolean {
+  if (tier === "restricted") return true;
+  return isRecord(metadata) && metadata.sensitivity_tier === "restricted";
+}
+
+/**
+ * PostgREST filter that drops rows whose `metadata.sensitivity_tier` copy is
+ * restricted; used beside `.neq("sensitivity_tier", "restricted")`.
+ */
+const METADATA_NOT_RESTRICTED =
+  "metadata->>sensitivity_tier.is.null,metadata->>sensitivity_tier.neq.restricted";
+
+const LOOKUP_BATCH = 100;
+
+/**
+ * For RPCs that return neither `source_type` nor `sensitivity_tier`
+ * (match_thoughts, get_thought_connections): read them by id, so the
+ * restricted filter and the quote fence decide from the columns. Returns
+ * null when a lookup fails, and the caller refuses the whole read rather
+ * than return rows it could not check. A row the lookup does not find is
+ * treated as unknown: dropped by the restricted filter.
+ */
+async function lookupSources(
+  ids: unknown[],
+): Promise<Map<string, SourceInfo> | null> {
   const map = new Map<string, SourceInfo>();
   const wanted = ids.filter((id): id is string => typeof id === "string");
-  if (!quoteFenceOn() || wanted.length === 0) return map;
-  const { data, error } = await supabase
-    .from("thoughts")
-    .select("id, source_type, metadata")
-    .in("id", wanted);
-  if (error) {
-    console.error("quote fence source lookup failed; rows stay fenced", error);
-    return map;
-  }
-  for (const row of (data ?? []) as Record<string, unknown>[]) {
-    map.set(String(row.id), {
-      source_type: row.source_type,
-      metadata: row.metadata,
-    });
+  for (let at = 0; at < wanted.length; at += LOOKUP_BATCH) {
+    const { data, error } = await supabase
+      .from("thoughts")
+      .select("id, source_type, sensitivity_tier, metadata")
+      .in("id", wanted.slice(at, at + LOOKUP_BATCH));
+    if (error) {
+      console.error("thought source/sensitivity lookup failed", error);
+      return null;
+    }
+    for (const row of (data ?? []) as Record<string, unknown>[]) {
+      map.set(String(row.id), {
+        source_type: row.source_type,
+        sensitivity_tier: row.sensitivity_tier,
+        metadata: row.metadata,
+      });
+    }
   }
   return map;
+}
+
+/** Keeps only rows the lookup found and that are not restricted. */
+function dropRestricted<T extends Record<string, unknown>>(
+  rows: T[],
+  sources: Map<string, SourceInfo>,
+): T[] {
+  return rows.filter((row) => {
+    const found = sources.get(String(row.id));
+    return !!found && !isRestricted(found.sensitivity_tier, found.metadata);
+  });
 }
 
 /**
@@ -156,6 +201,19 @@ function fenceContentRows<T extends Record<string, unknown>>(
     );
   }
   return { rows: kept, lines, withheld };
+}
+
+/**
+ * The refusal for restricted content: names the kinds the secret detector
+ * found, never the matched text.
+ */
+function restrictedRefusal(subject: string, kinds: string[]): string {
+  const found = kinds.length > 0 ? kinds.join(", ") : "restricted content";
+  return (
+    `${subject} looks like it holds a secret or identifier (${found}). ` +
+    "Restricted content is local-only and cannot be stored through cloud MCP. " +
+    "Remove the value (or replace it with a password-manager reference) and try again."
+  );
 }
 
 function withNote(text: string, withheld: number): string {
@@ -301,15 +359,14 @@ server.registerTool(
       // over-fetch slack to avoid silently returning zero results on active
       // brains with old date windows. See `known limitations` in the README.
       const dateFilterActive = !!(startDate || endDate);
-      // Forward filters into the RPC payload — ignored by older RPC versions
-      // but used by versions that support them, at which point the
-      // post-filter becomes a no-op.
+      // match_thoughts treats `filter` as a metadata containment test
+      // (`metadata @> filter`) in every OB1 schema, so only the caller's
+      // metadata filter goes in. Sending control keys such as
+      // `exclude_restricted` or dates there matched no row at all. The
+      // restricted and date filters run below, on the looked-up columns.
       const semanticFilter: Record<string, unknown> = {
         ...(metadataFilter as Record<string, unknown>),
-        exclude_restricted: true,
       };
-      if (startDate) semanticFilter.start_date = startDate;
-      if (endDate) semanticFilter.end_date = endDate;
 
       // Over-fetch when date filter is active so client-side post-filter
       // has headroom. 3x the requested limit is a reasonable compromise
@@ -330,21 +387,30 @@ server.registerTool(
         throw new Error(`match_thoughts failed: ${error.message}`);
       }
 
-      const allRows = (data ?? []) as ThoughtRow[];
-      const rows = allRows
-        .filter((row) => row.sensitivity_tier !== "restricted")
+      const datedRows = ((data ?? []) as ThoughtRow[])
         .filter((row) => !startDate || row.created_at >= startDate)
-        .filter((row) => !endDate || row.created_at <= endDate)
-        .slice(0, limit);
+        .filter((row) => !endDate || row.created_at <= endDate);
+
+      // match_thoughts returns neither sensitivity_tier nor source_type:
+      // read both by id, drop restricted rows (column or metadata copy),
+      // and refuse the read if the lookup fails.
+      const sources = await lookupSources(datedRows.map((row) => row.id));
+      if (!sources) {
+        throw new Error(
+          "could not check sensitivity for the semantic results; nothing returned",
+        );
+      }
+      const rows = dropRestricted(
+        datedRows as unknown as Record<string, unknown>[],
+        sources,
+      ).slice(0, limit);
 
       if (rows.length === 0) {
         return toolSuccess("No matches found.", { results: [] });
       }
 
-      // match_thoughts does not return source_type: read it by id.
-      const sources = await lookupSources(rows.map((row) => row.id));
       const fenced = fenceContentRows(
-        rows as unknown as Record<string, unknown>[],
+        rows,
         (row) => {
           const found = sources.get(String(row.id));
           return {
@@ -429,7 +495,8 @@ server.registerTool(
       let countQuery = supabase
         .from("thoughts")
         .select("id", { count: "exact", head: true })
-        .neq("sensitivity_tier", "restricted");
+        .neq("sensitivity_tier", "restricted")
+        .or(METADATA_NOT_RESTRICTED);
       if (type) countQuery = countQuery.eq("type", type);
       if (sourceType) countQuery = countQuery.eq("source_type", sourceType);
       if (startDate) countQuery = countQuery.gte("created_at", startDate);
@@ -442,6 +509,7 @@ server.registerTool(
           "id, content, type, source_type, importance, quality_score, sensitivity_tier, metadata, created_at, updated_at",
         )
         .neq("sensitivity_tier", "restricted")
+        .or(METADATA_NOT_RESTRICTED)
         .order(sort, { ascending: order === "asc" })
         .range(offset, offset + limit - 1);
 
@@ -524,7 +592,7 @@ server.registerTool(
 
       const row = data as ThoughtRow;
 
-      if (row.sensitivity_tier === "restricted") {
+      if (isRestricted(row.sensitivity_tier, row.metadata)) {
         return toolFailure("This thought is restricted.");
       }
 
@@ -613,7 +681,7 @@ server.registerTool(
         return toolFailure(`Thought #${id} not found`);
       }
 
-      if (existing.sensitivity_tier === "restricted") {
+      if (isRestricted(existing.sensitivity_tier, existing.metadata)) {
         return toolFailure("Cannot update restricted thought");
       }
 
@@ -628,16 +696,7 @@ server.registerTool(
       // restricted updates before paying for embedding + classification.
       const sensitivity = detectSensitivity(content);
       if (sensitivity.tier === "restricted") {
-        const reasons =
-          sensitivity.reasons.length > 0
-            ? ` Reasons: ${sensitivity.reasons.join(", ")}.`
-            : "";
-        return toolFailure(
-          "Updated content contains restricted patterns (SSN, credit card, " +
-            "API key, etc). Restricted content is local-only and cannot be " +
-            "stored in cloud MCP." +
-            reasons,
-        );
+        return toolFailure(restrictedRefusal("Updated content", sensitivity.reasons));
       }
 
       const [embedding, extracted] = await Promise.all([
@@ -749,9 +808,7 @@ server.registerTool(
       // Pre-flight sensitivity check — restricted content blocked from cloud
       const sensitivity = detectSensitivity(content);
       if (sensitivity.tier === "restricted") {
-        return toolFailure(
-          "Restricted thoughts are local-only and cannot be captured through cloud MCP.",
-        );
+        return toolFailure(restrictedRefusal("Content", sensitivity.reasons));
       }
 
       // Fingerprint-first dedup: if the exact content was already captured,
@@ -771,11 +828,14 @@ server.registerTool(
         if (!existingError && existing) {
           // The duplicate may be another source's thought: fence its
           // metadata like any read (a withheld row returns no metadata).
-          const fence = rowFence({
-            id: existing.id,
-            sourceType: existing.source_type,
-            metadata: existing.metadata,
-          });
+          // A restricted duplicate returns no metadata at all.
+          const fence = isRestricted(existing.sensitivity_tier, existing.metadata)
+            ? null
+            : rowFence({
+              id: existing.id,
+              sourceType: existing.source_type,
+              metadata: existing.metadata,
+            });
           return toolSuccess(
             `Duplicate of thought #${existing.id} (${existing.type}). No new capture.`,
             {
@@ -818,16 +878,23 @@ server.registerTool(
       }
 
       const result = data as UpsertThoughtResult | null;
-      if (!result?.thought_id) {
+      const thoughtId = result?.thought_id ?? result?.id;
+      if (!result || !thoughtId) {
         throw new Error("upsert_thought returned no result");
       }
+      // `action` from older copies; otherwise matched_via is "inserted"
+      // (or absent) for a new row and names the match for a merge.
+      const action = result.action ??
+        (!result.matched_via || result.matched_via === "inserted"
+          ? "inserted"
+          : "updated");
 
       return toolSuccess(
-        `${result.action === "inserted" ? "Captured new" : "Updated"} thought #${result.thought_id} as ${prepared.type}.`,
+        `${action === "inserted" ? "Captured new" : "Updated"} thought #${thoughtId} as ${prepared.type}.`,
         {
-          thought_id: result.thought_id,
-          action: result.action,
-          content_fingerprint: result.content_fingerprint,
+          thought_id: thoughtId,
+          action,
+          content_fingerprint: result.content_fingerprint ?? result.fingerprint,
           type: prepared.type,
           sensitivity_tier: prepared.sensitivity_tier,
           metadata: prepared.metadata,
@@ -1102,13 +1169,20 @@ server.registerTool(
       }
 
       // get_thought_connections returns neither source_type nor metadata:
-      // read them by id. preview, content and the shared topic/people
-      // strings are this row's text, so they share its fence.
+      // read them by id. The RPC drops rows whose column is restricted;
+      // the lookup also drops a restricted metadata copy, and a failed
+      // lookup refuses the read. preview, content and the shared
+      // topic/people strings are this row's text, so they share its fence.
       const sources = await lookupSources(rows.map((row) => row.id));
+      if (!sources) {
+        throw new Error(
+          "could not check sensitivity for the related thoughts; nothing returned",
+        );
+      }
       const kept: Record<string, unknown>[] = [];
       const lines: string[] = [];
       let withheld = 0;
-      for (const row of rows) {
+      for (const row of dropRestricted(rows, sources)) {
         const found = sources.get(String(row.id));
         const fence = rowFence({
           id: row.id,
@@ -1447,6 +1521,7 @@ server.registerTool(
           )
           .in("id", thoughtIds)
           .neq("sensitivity_tier", "restricted")
+          .or(METADATA_NOT_RESTRICTED)
           .order("created_at", { ascending: false })
           .limit(20);
 
