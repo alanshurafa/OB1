@@ -136,6 +136,8 @@ If you also have the original `server/` connector active, you will see both tool
 | 12 | `entity_detail` | Full entity profile: aliases, linked thoughts, relationship edges | Knowledge Graph |
 | 13 | `ops_source_monitor` | Per-source ingestion volume, errors, and failure samples | Ops Views |
 
+**ID types.** Thought IDs are UUID strings (`thoughts.id`), so `get_thought`, `update_thought` and `related_thoughts` take a UUID, for example `0b6f3c5e-1a2d-4c7e-9f10-2d3e4f5a6b7c`. Anything else is rejected with a validation error. `entity_id` in `entity_detail` stays an integer because `entities.id` is a bigint in `schemas/entity-extraction`.
+
 ### Intentionally Excluded From This Release
 
 - **`delete_thought`** is intentionally not included in this initial PR. It requires a `deleted_at` shadow column and a restore workflow to align with the maintainer's "depreciate and version rather than delete" preference (see PR #127 closure). It will ship in a follow-up once that column lands in `schemas/enhanced-thoughts` and a sibling `restore_thought` tool can be published alongside it.

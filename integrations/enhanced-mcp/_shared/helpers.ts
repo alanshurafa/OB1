@@ -80,6 +80,17 @@ export function asInteger(value: unknown, fallback: number, min: number, max: nu
   return Math.round(asNumber(value, fallback, min, max));
 }
 
+/** Matches any canonical 8-4-4-4-12 hex UUID (thoughts.id is a uuid). */
+export const UUID_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** Returns the trimmed, lower-cased UUID, or "" when the value is not one. */
+export function asUuid(value: unknown): string {
+  if (typeof value !== "string") return "";
+  const trimmed = value.trim();
+  return UUID_PATTERN.test(trimmed) ? trimmed.toLowerCase() : "";
+}
+
 export function asBoolean(value: unknown, fallback: boolean): boolean {
   return typeof value === "boolean" ? value : fallback;
 }
