@@ -41,7 +41,7 @@ export function quoteFenceOn(): boolean {
   return parseQuoteFenceSetting(Deno.env.get("QUOTE_FENCE"));
 }
 
-function ownerSources(): string[] {
+export function ownerSources(): string[] {
   return parseOwnerSources(Deno.env.get("QUOTE_FENCE_OWNER_SOURCES"));
 }
 

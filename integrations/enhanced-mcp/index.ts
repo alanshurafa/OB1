@@ -36,6 +36,13 @@ import {
   withheldNote,
   type RowFence,
 } from "./_shared/fence.ts";
+import { orderByCorrections } from "./_shared/ordering.ts";
+import {
+  resolvePhraseNow,
+  resolveWhen,
+  inWindow,
+  windowFilter,
+} from "./_shared/time-window.ts";
 
 // ── Environment ───────────────────────────────────────────────────────────
 
@@ -228,6 +235,80 @@ const server = new McpServer({
   version: "1.0.0",
 });
 
+// ── Fused search, time windows and correction ordering helpers ────────────
+
+/** How long a missing search_thoughts_hybrid is remembered before asking again. */
+const HYBRID_MISSING_TTL_MS = 5 * 60_000;
+let hybridMissingUntil = 0;
+
+/** PostgREST answers PGRST202 for a function it does not know; Postgres 42883. */
+function isMissingFunction(error: { code?: string; message?: string }): boolean {
+  return (
+    error.code === "PGRST202" ||
+    error.code === "42883" ||
+    /could not find the function|function .* does not exist/i.test(
+      error.message ?? "",
+    )
+  );
+}
+
+/** The hybrid RPC name; one place, so a test copy can point elsewhere. */
+const HYBRID_RPC = "search_thoughts_hybrid";
+
+/**
+ * Entity ids per thought when `schemas/entity-extraction` is installed
+ * (`thought_entities`), else undefined: correction ordering then asks for
+ * one more shared query term instead of a shared entity.
+ */
+async function entityIdsFor(
+  ids: string[],
+): Promise<Map<string, string[]> | undefined> {
+  if (ids.length === 0) return undefined;
+  if (!(await tableExists(supabase, "thought_entities"))) return undefined;
+  const map = new Map<string, string[]>();
+  for (let at = 0; at < ids.length; at += LOOKUP_BATCH) {
+    const { data, error } = await supabase
+      .from("thought_entities")
+      .select("thought_id, entity_id")
+      .in("thought_id", ids.slice(at, at + LOOKUP_BATCH));
+    if (error) {
+      console.error("thought_entities lookup failed; ordering without entities", error);
+      return undefined;
+    }
+    for (const row of (data ?? []) as Record<string, unknown>[]) {
+      const key = String(row.thought_id);
+      const list = map.get(key) ?? [];
+      list.push(String(row.entity_id));
+      map.set(key, list);
+    }
+  }
+  return map;
+}
+
+/** ` [corrected by #<id>]` for a corrected row, else "". */
+function correctedLabel(row: Record<string, unknown>): string {
+  return typeof row.corrected_by === "string"
+    ? ` [corrected by #${row.corrected_by}]`
+    : "";
+}
+
+/** Text answer and structured result for an ordered, fenced result list. */
+function searchResult(
+  rows: Record<string, unknown>[],
+  sourceOf: (row: Record<string, unknown>) => { sourceType: unknown; metadata: unknown },
+  prefixOf: (row: Record<string, unknown>, index: number) => string,
+  extra: Record<string, unknown>,
+  header: string[],
+) {
+  const fenced = fenceContentRows(rows, sourceOf, prefixOf, 500);
+  const lines = [...header, ...fenced.lines];
+  return toolSuccess(withNote(lines.join("\n"), fenced.withheld), {
+    results: fenced.rows,
+    ...(fenced.withheld > 0 && { withheld: fenced.withheld }),
+    ...extra,
+  });
+}
+
 // ── 1. brain_search_thoughts ────────────────────────────────────────────
 
 server.registerTool(
@@ -235,14 +316,14 @@ server.registerTool(
   {
     title: "Search Thoughts (Enhanced)",
     description:
-      "Search over your stored thoughts. Supports semantic (vector) and text (full-text) modes. Namespaced with brain_ prefix to avoid collision with the stock search_thoughts tool when both MCP servers are connected.",
+      "Search over your stored thoughts. Semantic mode uses fused (vector + full-text) search when the hybrid-search schema is installed, and plain vector search otherwise; text mode is full-text only. Optional `when` takes a time phrase such as \"last week\". A newer thought that corrects an older one is listed first and the older one is labelled. Namespaced with brain_ prefix to avoid collision with the stock search_thoughts tool when both MCP servers are connected.",
     inputSchema: z.object({
       query: z.string().min(2).describe("Search query"),
       mode: z
         .enum(["semantic", "text"])
         .default("semantic")
         .optional()
-        .describe("Search mode: semantic (vector similarity) or text (full-text search)"),
+        .describe("Search mode: semantic (fused or vector) or text (full-text search)"),
       limit: z.number().int().min(1).max(50).default(8).optional(),
       offset: z
         .number()
@@ -258,6 +339,12 @@ server.registerTool(
         .default(0.3)
         .optional()
         .describe("Minimum similarity threshold (semantic mode only)"),
+      when: z
+        .string()
+        .optional()
+        .describe(
+          "Time phrase for created_at, e.g. \"last week\", \"yesterday\", \"in September\", \"since 2026-03-01\". Needs the BRAIN_TIMEZONE setting. Do not combine with start_date/end_date.",
+        ),
       start_date: z
         .string()
         .optional()
@@ -291,6 +378,12 @@ server.registerTool(
         return toolFailure("query must be at least 2 characters");
       }
 
+      const resolved = resolveWhen(raw.when, !!(startDate || endDate));
+      if (!resolved.ok) return toolFailure(resolved.message);
+      const window = resolved.value;
+      const windowHeader = window ? [`When: ${window.description}`] : [];
+      const windowPayload = window ? { when: window.range } : {};
+
       if (mode === "text") {
         const filter: Record<string, unknown> = {
           ...(metadataFilter as Record<string, unknown>),
@@ -298,6 +391,7 @@ server.registerTool(
         filter.exclude_restricted = true;
         if (startDate) filter.start_date = startDate;
         if (endDate) filter.end_date = endDate;
+        if (window) Object.assign(filter, windowFilter(window));
 
         const { data, error } = await supabase.rpc("search_thoughts_text", {
           p_query: query,
@@ -310,17 +404,15 @@ server.registerTool(
           throw new Error(`search_thoughts_text failed: ${error.message}`);
         }
 
-        const rows = (data ?? []) as ThoughtRow[];
+        const rows = ((data ?? []) as unknown as Record<string, unknown>[])
+          .filter((row) => inWindow(row.created_at, window));
         const totalCount =
-          rows.length > 0
-            ? Number(
-                (rows[0] as Record<string, unknown>).total_count ?? rows.length,
-              )
-            : 0;
+          rows.length > 0 ? Number(rows[0].total_count ?? rows.length) : 0;
 
         if (rows.length === 0) {
-          return toolSuccess("No matches found.", {
+          return toolSuccess([...windowHeader, "No matches found."].join("\n"), {
             results: [],
+            ...windowPayload,
             pagination: {
               total: 0,
               offset,
@@ -330,52 +422,148 @@ server.registerTool(
           });
         }
 
-        const fenced = fenceContentRows(
-          rows as unknown as Record<string, unknown>[],
-          (row) => ({ sourceType: row.source_type, metadata: row.metadata }),
-          (row, index) =>
-            `${offset + index + 1}. [${Number(row.rank ?? 0).toFixed(3)}] (${row.type}) #${row.id}`,
-          500,
+        // Correction ordering within this page (text mode pages in SQL).
+        const sourceOf = (row: Record<string, unknown>) => ({
+          sourceType: row.source_type,
+          metadata: row.metadata,
+        });
+        const ordered = orderByCorrections(
+          rows,
+          query,
+          rows.length,
+          sourceOf,
+          await entityIdsFor(rows.map((row) => String(row.id))),
         );
 
-        return toolSuccess(withNote(fenced.lines.join("\n"), fenced.withheld), {
-          results: fenced.rows,
-          ...(fenced.withheld > 0 && { withheld: fenced.withheld }),
-          pagination: {
-            total: totalCount,
-            offset,
-            limit,
-            has_more: offset + rows.length < totalCount,
+        return searchResult(
+          ordered.rows,
+          sourceOf,
+          (row, index) =>
+            `${offset + index + 1}. [${Number(row.rank ?? 0).toFixed(3)}] (${row.type}) #${row.id}${correctedLabel(row)}`,
+          {
+            search: "text",
+            ...windowPayload,
+            pagination: {
+              total: totalCount,
+              offset,
+              limit,
+              has_more: offset + rows.length < totalCount,
+            },
           },
-        });
+          windowHeader,
+        );
       }
 
-      // Semantic search (default)
-      //
-      // NOTE: `match_thoughts` returns the top-N by similarity and then we
-      // date-filter client-side. When the RPC supports date/tier filters in
-      // its `filter` JSONB payload they'll be honored pre-cutoff and the
-      // behavior is server-side correct; when it doesn't, we rely on an
-      // over-fetch slack to avoid silently returning zero results on active
-      // brains with old date windows. See `known limitations` in the README.
-      const dateFilterActive = !!(startDate || endDate);
+      // Semantic search (default). Candidates are over-fetched so the date,
+      // restricted and correction steps have headroom; correction ordering
+      // runs over every candidate, then the first `limit` are returned.
+      const dateFilterActive = !!(startDate || endDate || window);
+
+      // The embedding: a failure (or no key) still lets fused search run
+      // its text arm, so the search does not fail outright.
+      let queryEmbedding: number[] | null = null;
+      let embeddingError: string | null = null;
+      try {
+        queryEmbedding = await embedText(query);
+      } catch (error) {
+        embeddingError = String(error);
+      }
+
+      // ── Fused search (schemas/hybrid-search), when installed ──
+      if (Date.now() >= hybridMissingUntil) {
+        const fetchCount = Math.min(Math.max(limit * 3, limit + 20), 100);
+        const filters: Record<string, unknown> = {
+          ...(metadataFilter as Record<string, unknown>),
+          min_similarity: minSimilarity,
+        };
+        if (startDate) filters.start_date = startDate;
+        if (endDate) filters.end_date = endDate;
+        if (window) Object.assign(filters, windowFilter(window));
+
+        const { data, error } = await supabase.rpc(HYBRID_RPC, {
+          query_text: query,
+          query_embedding: queryEmbedding,
+          match_count: fetchCount,
+          filters,
+        });
+
+        if (error && isMissingFunction(error)) {
+          // Not installed: remember for a while and use the vector path.
+          hybridMissingUntil = Date.now() + HYBRID_MISSING_TTL_MS;
+        } else if (error) {
+          // Installed but failing: surface it. Falling back would hide a
+          // broken install behind different (vector-only) results.
+          throw new Error(`${HYBRID_RPC} failed: ${error.message}`);
+        } else {
+          hybridMissingUntil = 0;
+          // The RPC returns source_type and sensitivity_tier, and already
+          // drops restricted rows; the check is kept here as well.
+          const rows = ((data ?? []) as unknown as Record<string, unknown>[])
+            .filter((row) => !isRestricted(row.sensitivity_tier, row.metadata))
+            .filter((row) => inWindow(row.created_at, window));
+          const textOnly = queryEmbedding === null;
+          const header = [
+            ...windowHeader,
+            ...(textOnly
+              ? [
+                "(Embedding unavailable; fused search ran its full-text arm only.)",
+              ]
+              : []),
+          ];
+          const extra = {
+            search: "hybrid",
+            ...(textOnly && { text_only: true }),
+            ...windowPayload,
+          };
+          if (rows.length === 0) {
+            return toolSuccess([...header, "No matches found."].join("\n"), {
+              results: [],
+              ...extra,
+            });
+          }
+          const sourceOf = (row: Record<string, unknown>) => ({
+            sourceType: row.source_type,
+            metadata: row.metadata,
+          });
+          const ordered = orderByCorrections(
+            rows,
+            query,
+            limit,
+            sourceOf,
+            await entityIdsFor(rows.map((row) => String(row.id))),
+          );
+          const rank = (value: unknown) => (value == null ? "-" : String(value));
+          return searchResult(
+            ordered.rows,
+            sourceOf,
+            (row, index) =>
+              `${index + 1}. [fused ${Number(row.fused_score ?? 0).toFixed(4)} | vector #${rank(row.vector_rank)} | text #${rank(row.text_rank)}] (${row.type ?? "unknown"}) #${row.id}${correctedLabel(row)}`,
+            extra,
+            header,
+          );
+        }
+      }
+
+      // ── Vector fallback (match_thoughts) ──
+      if (queryEmbedding === null) {
+        throw new Error(
+          `embedding failed and fused search is not installed: ${embeddingError}`,
+        );
+      }
       // match_thoughts treats `filter` as a metadata containment test
       // (`metadata @> filter`) in every OB1 schema, so only the caller's
-      // metadata filter goes in. Sending control keys such as
-      // `exclude_restricted` or dates there matched no row at all. The
-      // restricted and date filters run below, on the looked-up columns.
+      // metadata filter goes in. The restricted and date filters run below,
+      // on the looked-up columns.
       const semanticFilter: Record<string, unknown> = {
         ...(metadataFilter as Record<string, unknown>),
       };
 
-      // Over-fetch when date filter is active so client-side post-filter
-      // has headroom. 3x the requested limit is a reasonable compromise
-      // between cost and correctness for dense recent brains.
+      // Over-fetch when a date filter is active so the client-side filter
+      // has headroom.
       const fetchCount = dateFilterActive
         ? Math.min(Math.max(limit * 3, 50), 500)
         : Math.min(limit + 20, 200);
 
-      const queryEmbedding = await embedText(query);
       const { data, error } = await supabase.rpc("match_thoughts", {
         query_embedding: queryEmbedding,
         match_count: fetchCount,
@@ -389,7 +577,8 @@ server.registerTool(
 
       const datedRows = ((data ?? []) as ThoughtRow[])
         .filter((row) => !startDate || row.created_at >= startDate)
-        .filter((row) => !endDate || row.created_at <= endDate);
+        .filter((row) => !endDate || row.created_at <= endDate)
+        .filter((row) => inWindow(row.created_at, window));
 
       // match_thoughts returns neither sensitivity_tier nor source_type:
       // read both by id, drop restricted rows (column or metadata copy),
@@ -400,36 +589,45 @@ server.registerTool(
           "could not check sensitivity for the semantic results; nothing returned",
         );
       }
-      const rows = dropRestricted(
+      const kept = dropRestricted(
         datedRows as unknown as Record<string, unknown>[],
         sources,
-      ).slice(0, limit);
+      );
+      const extra = { search: "semantic", ...windowPayload };
 
-      if (rows.length === 0) {
-        return toolSuccess("No matches found.", { results: [] });
+      if (kept.length === 0) {
+        return toolSuccess([...windowHeader, "No matches found."].join("\n"), {
+          results: [],
+          ...extra,
+        });
       }
 
-      const fenced = fenceContentRows(
-        rows,
-        (row) => {
-          const found = sources.get(String(row.id));
-          return {
-            sourceType: found?.source_type,
-            metadata: found ? found.metadata : row.metadata,
-          };
-        },
+      const sourceOf = (row: Record<string, unknown>) => {
+        const found = sources.get(String(row.id));
+        return {
+          sourceType: found?.source_type,
+          metadata: found ? found.metadata : row.metadata,
+        };
+      };
+      const ordered = orderByCorrections(
+        kept,
+        query,
+        limit,
+        sourceOf,
+        await entityIdsFor(kept.map((row) => String(row.id))),
+      );
+
+      return searchResult(
+        ordered.rows,
+        sourceOf,
         (row, index) => {
           const metadata = isRecord(row.metadata) ? row.metadata : {};
           const type = asString(metadata.type, asString(row.type, "unknown"));
-          return `${index + 1}. [${Number(row.similarity ?? 0).toFixed(3)}] (${type}) #${row.id}`;
+          return `${index + 1}. [${Number(row.similarity ?? 0).toFixed(3)}] (${type}) #${row.id}${correctedLabel(row)}`;
         },
-        500,
+        extra,
+        windowHeader,
       );
-
-      return toolSuccess(withNote(fenced.lines.join("\n"), fenced.withheld), {
-        results: fenced.rows,
-        ...(fenced.withheld > 0 && { withheld: fenced.withheld }),
-      });
     } catch (error) {
       console.error("brain_search_thoughts failed", error);
       return toolFailure(String(error));
@@ -458,6 +656,12 @@ server.registerTool(
         .string()
         .optional()
         .describe("Filter by source type (e.g. chatgpt_import, mcp)"),
+      when: z
+        .string()
+        .optional()
+        .describe(
+          "Time phrase for created_at, e.g. \"last week\" or \"in September\". Needs the BRAIN_TIMEZONE setting. Do not combine with start_date/end_date.",
+        ),
       start_date: z
         .string()
         .optional()
@@ -488,6 +692,9 @@ server.registerTool(
       const endDate = raw.end_date
         ? asString(raw.end_date, "").trim()
         : null;
+      const resolved = resolveWhen(raw.when, !!(startDate || endDate));
+      if (!resolved.ok) return toolFailure(resolved.message);
+      const window = resolved.value;
       const sort = asString(raw.sort, "created_at");
       const order = asString(raw.order, "desc");
 
@@ -501,6 +708,12 @@ server.registerTool(
       if (sourceType) countQuery = countQuery.eq("source_type", sourceType);
       if (startDate) countQuery = countQuery.gte("created_at", startDate);
       if (endDate) countQuery = countQuery.lte("created_at", endDate);
+      if (window?.startInstant) {
+        countQuery = countQuery.gte("created_at", window.startInstant);
+      }
+      if (window?.endInstant) {
+        countQuery = countQuery.lt("created_at", window.endInstant);
+      }
 
       // Data query
       let dataQuery = supabase
@@ -517,6 +730,12 @@ server.registerTool(
       if (sourceType) dataQuery = dataQuery.eq("source_type", sourceType);
       if (startDate) dataQuery = dataQuery.gte("created_at", startDate);
       if (endDate) dataQuery = dataQuery.lte("created_at", endDate);
+      if (window?.startInstant) {
+        dataQuery = dataQuery.gte("created_at", window.startInstant);
+      }
+      if (window?.endInstant) {
+        dataQuery = dataQuery.lt("created_at", window.endInstant);
+      }
 
       const [countRes, dataRes] = await Promise.all([countQuery, dataQuery]);
 
@@ -537,14 +756,18 @@ server.registerTool(
         500,
       );
       const text = withNote(
-        rows.length === 0
-          ? "No thoughts found matching filters."
-          : fenced.lines.join("\n"),
+        [
+          ...(window ? [`When: ${window.description}`] : []),
+          rows.length === 0
+            ? "No thoughts found matching filters."
+            : fenced.lines.join("\n"),
+        ].join("\n"),
         fenced.withheld,
       );
 
       return toolSuccess(text, {
         results: fenced.rows,
+        ...(window && { when: window.range }),
         ...(fenced.withheld > 0 && { withheld: fenced.withheld }),
         pagination: { total, offset, limit, has_more: hasMore },
       });
@@ -985,6 +1208,12 @@ server.registerTool(
       query: z.string().min(2).describe("Search query"),
       limit: z.number().int().min(1).max(50).default(8).optional(),
       offset: z.number().int().min(0).default(0).optional(),
+      when: z
+        .string()
+        .optional()
+        .describe(
+          "Time phrase for created_at, e.g. \"last week\" or \"yesterday\". Needs the BRAIN_TIMEZONE setting.",
+        ),
     }),
   },
   async (params) => {
@@ -998,10 +1227,17 @@ server.registerTool(
         return toolFailure("query must be at least 2 characters");
       }
 
+      const resolved = resolveWhen(raw.when, false);
+      if (!resolved.ok) return toolFailure(resolved.message);
+      const window = resolved.value;
+
       const { data, error } = await supabase.rpc("search_thoughts_text", {
         p_query: query,
         p_limit: limit,
-        p_filter: { exclude_restricted: true },
+        p_filter: {
+          exclude_restricted: true,
+          ...(window ? windowFilter(window) : {}),
+        },
         p_offset: offset,
       });
 
@@ -1009,10 +1245,15 @@ server.registerTool(
         throw new Error(`search_thoughts_text failed: ${error.message}`);
       }
 
-      const rows = (data ?? []) as ThoughtRow[];
+      const rows = ((data ?? []) as ThoughtRow[])
+        .filter((row) => inWindow(row.created_at, window));
+      const header = window ? [`When: ${window.description}`] : [];
 
       if (rows.length === 0) {
-        return toolSuccess("No matches found.", { results: [] });
+        return toolSuccess([...header, "No matches found."].join("\n"), {
+          results: [],
+          ...(window && { when: window.range }),
+        });
       }
 
       const fenced = fenceContentRows(
@@ -1023,10 +1264,14 @@ server.registerTool(
         500,
       );
 
-      return toolSuccess(withNote(fenced.lines.join("\n"), fenced.withheld), {
-        results: fenced.rows,
-        ...(fenced.withheld > 0 && { withheld: fenced.withheld }),
-      });
+      return toolSuccess(
+        withNote([...header, ...fenced.lines].join("\n"), fenced.withheld),
+        {
+          results: fenced.rows,
+          ...(fenced.withheld > 0 && { withheld: fenced.withheld }),
+          ...(window && { when: window.range }),
+        },
+      );
     } catch (error) {
       console.error("search_thoughts_text failed", error);
       return toolFailure(String(error));
@@ -1223,6 +1468,44 @@ server.registerTool(
       );
     } catch (error) {
       console.error("related_thoughts failed", error);
+      return toolFailure(String(error));
+    }
+  },
+);
+
+// ── resolve_time_phrase ─────────────────────────────────────────────────
+
+server.registerTool(
+  "resolve_time_phrase",
+  {
+    title: "Resolve Time Phrase",
+    description:
+      "Resolve a time phrase such as \"last week\", \"yesterday\" or \"since March 3\" to the exact date range the search tools' `when` argument would use, in the BRAIN_TIMEZONE zone. Reads nothing from the brain.",
+    inputSchema: z.object({
+      phrase: z.string().min(1).describe("The time phrase to resolve"),
+    }),
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      openWorldHint: false,
+    },
+  },
+  (params) => {
+    try {
+      const phrase = asString((params as Record<string, unknown>).phrase, "").trim();
+      const resolved = resolvePhraseNow(phrase);
+      if (!resolved.ok) return toolFailure(resolved.message);
+      const range = resolved.value;
+      return toolSuccess(
+        [
+          range.description,
+          `Start (inclusive): ${range.startInstant ?? "open"}`,
+          `End (exclusive): ${range.endInstant ?? "open"}`,
+        ].join("\n"),
+        { phrase, range },
+      );
+    } catch (error) {
+      console.error("resolve_time_phrase failed", error);
       return toolFailure(String(error));
     }
   },
