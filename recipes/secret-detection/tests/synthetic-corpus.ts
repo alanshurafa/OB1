@@ -127,7 +127,7 @@ function buildPositives(seed: number): Readonly<Record<SecretMatchKind, readonly
     ],
     private_key_block: [privateKey("RSA "), privateKey("OPENSSH "), privateKey("")],
     op_reference: [
-      `DB_PASSWORD=${PREFIX.op}Synthetic-Vault/app-db/password`,
+      `DB_PASSWORD=${PREFIX.op}Example-Vault/app-db/password`,
       `read ${PREFIX.op}Dev/synthetic-item-7/credential?attribute=otp`,
     ],
     password_assignment: [

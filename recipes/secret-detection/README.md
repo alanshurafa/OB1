@@ -9,7 +9,7 @@ Open Brain captures whatever you paste into it, and sometimes that includes a pa
 - **`detectSecretPatterns(text)`** answers a closed verdict: `clear`, or `hold` with the kinds it found (`github_token`, `jwt`, `password_assignment`, ...). The verdict never contains the matched text, so you can log or store it safely.
 - **`redactEnvelope(fields)`** replaces each secret with a placeholder such as `⟦redacted:password_assignment#1⟧` and returns per-kind counts. The context word stays, so `DB_PASSWORD=⟦redacted:password_assignment#1⟧` still reads.
 
-It is a stricter replacement for loose regex lists such as `RESTRICTED_PATTERNS` in `integrations/enhanced-mcp/_shared/config.ts`. Those patterns fire on any nine-digit number or any 16-digit run, so random UUIDs and hashes get flagged. Here every rule is anchored on a token prefix (`sk-`, `ghp_`, `AKIA`, ...), a key name (`password=`, `api_key:`) or a fixed header (`-----BEGIN ... PRIVATE KEY-----`). Where a prefix is short or a key name is common, an accept check reads the value and rejects prose, placeholders (`${TOKEN}`, `<token>`, `changeme`) and code (`password = getPassword(user)`).
+It is a stricter replacement for loose regex lists such as `RESTRICTED_PATTERNS` in `integrations/enhanced-mcp/_shared/config.ts`. Those patterns fire on any nine-digit number or any 16-digit run, so random UUIDs and hashes get flagged. The detector never looks at bare numbers at all. Here every rule is anchored on a token prefix (`sk-`, `ghp_`, `AKIA`, ...), a key name (`password=`, `api_key:`) or a fixed header (`-----BEGIN ... PRIVATE KEY-----`). Where a prefix is short or a key name is common, an accept check reads the value and rejects prose, placeholders (`${TOKEN}`, `<token>`, `changeme`) and code (`password = getPassword(user)`).
 
 ### What it recognises
 
@@ -20,12 +20,12 @@ It is a stricter replacement for loose regex lists such as `RESTRICTED_PATTERNS`
 | Password-manager pointers (detector only) | `op_reference`. A redaction keeps these, because a pointer is what a secret should become. |
 | Government ids, cards, bank, identity documents, codes (redactor only) | `ssn`, `itin`, `card_number`, `card_cvv`, `card_expiry`, `bank_account`, `aba_routing`, `iban`, `swift_bic`, `drivers_license`, `passport_number`, `a_number`, `medicare_mbi`, `known_traveler`, `military_id`, `one_time_code`, `backup_codes`, `pin`, `security_answer` |
 
-No redaction rule fires on a bare number. A digit-only kind needs its context word within a short window ("SSN", "routing", "card"), and where a checksum exists (Luhn, ABA, IBAN mod-97) it must pass too.
+Digit-only kinds need a context word within a short window ("SSN", "routing", "passport"), and where a checksum exists (Luhn, ABA, IBAN mod-97) it must pass too. The one exception is card numbers: a standalone run of 13 to 16 digits that passes Luhn at a real issuer prefix (Visa, Mastercard, Amex and so on) is redacted with no card word, because that is what a pasted card looks like. About one random 16-digit number in 25 meets that test, so the redactor will occasionally replace a long numeric id; 17 to 19 digit runs still need a card word.
 
 ### Guarantees
 
 - **Linear time.** Every pattern is anchored and uses only bounded or single-class quantifiers. The tests time each rule on 1 MiB of adversarial near misses.
-- **Measured false positives.** 25 families of ids, hashes and UUIDs, 5,000 seeded samples each, must produce zero holds and zero redactions.
+- **Measured false positives.** The detector must hold none of 25 families of ids, hashes and UUIDs, 5,000 seeded samples each. The redactor must redact none of 24 of those families (all but bare 16-digit runs, see above), 2,000 samples each, both bare and beside every context word.
 - **Fail closed.** Input that is not text, or is over 4 MiB in total, is held (`unscannable` or `over_scan_limit`); the redactor throws `SecretRedactionError` instead of passing it through.
 - **Idempotent.** Re-redacting a redacted envelope changes nothing, and a kind's ordinals continue after the ones already present.
 - **Pure.** No network, filesystem, clock, randomness or npm dependency. The tests check the import graph.

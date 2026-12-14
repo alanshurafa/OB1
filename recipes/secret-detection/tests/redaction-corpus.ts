@@ -131,7 +131,7 @@ export const REDACTION_POSITIVES: readonly PlantedValue[] = Object.freeze([
  */
 export const REDACTION_NEGATIVES: readonly string[] = Object.freeze([
   // Git SHAs, ISO timestamps, Unix epochs.
-  "commit 86a3eb6f0c1d2e3f4a5b6c7d8e9f0a1b2c3d4e5f landed",
+  "commit 0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c landed",
   "2026-10-05T21:14:07.123Z and 2026-10-05 17:14:07-04:00",
   "epoch 1759700047 and 1759700047123 ms",
   // Phone numbers and ZIP+4.
@@ -185,7 +185,7 @@ export const REDACTION_NEGATIVES: readonly string[] = Object.freeze([
   "Authorization: Bearer <token>",
   "postgres://user:password@localhost:5432/db",
   "https://example.com:443/path?q=1",
-  "op://Development/app-db/password is the reference",
+  "op://Example-Vault/app-db/password is the reference",
   "-----BEGIN PUBLIC KEY----- and -----BEGIN CERTIFICATE-----",
   // Codes that are not one-time codes.
   "zip code 10001 and area code 212 and error code 5012 and HTTP status code 503",
