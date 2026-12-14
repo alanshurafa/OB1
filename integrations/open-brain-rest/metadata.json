@@ -3,5 +3,5 @@
   "description": "Supabase Edge Function REST gateway for the OB1 dashboard thoughts, workflow, search, audit, duplicate-review, and (optional) CRM contact/proposal and wiki page/section surfaces.",
   "type": "integration",
   "status": "experimental",
-  "version": "0.2.0"
+  "version": "0.2.1"
 }
