@@ -27,6 +27,15 @@ import {
   UUID_PATTERN,
   isRecord,
 } from "./_shared/helpers.ts";
+import {
+  entityLeaves,
+  previewLine,
+  quoteFenceOn,
+  rowFence,
+  stripEchoedFence,
+  withheldNote,
+  type RowFence,
+} from "./_shared/fence.ts";
 
 // ── Environment ───────────────────────────────────────────────────────────
 
@@ -78,6 +87,80 @@ function toolFailure(message: string) {
 function truncateContent(content: string, maxLen: number): string {
   if (!content || content.length <= maxLen) return content;
   return content.slice(0, maxLen) + "...";
+}
+
+type SourceInfo = { source_type: unknown; metadata: unknown };
+
+/**
+ * For RPCs that do not return the `source_type` column (match_thoughts,
+ * get_thought_connections): read it by id so the fence decides from the
+ * column. A row this lookup does not return, or a failed lookup, leaves the
+ * source unknown, and an unknown source is fenced, never returned bare.
+ */
+async function lookupSources(ids: unknown[]): Promise<Map<string, SourceInfo>> {
+  const map = new Map<string, SourceInfo>();
+  const wanted = ids.filter((id): id is string => typeof id === "string");
+  if (!quoteFenceOn() || wanted.length === 0) return map;
+  const { data, error } = await supabase
+    .from("thoughts")
+    .select("id, source_type, metadata")
+    .in("id", wanted);
+  if (error) {
+    console.error("quote fence source lookup failed; rows stay fenced", error);
+    return map;
+  }
+  for (const row of (data ?? []) as Record<string, unknown>[]) {
+    map.set(String(row.id), {
+      source_type: row.source_type,
+      metadata: row.metadata,
+    });
+  }
+  return map;
+}
+
+/**
+ * Applies the quote fence to rows that carry `content` (and `metadata`):
+ * returns the fenced copies (withheld rows dropped), one text line per kept
+ * row built from the 500-character preview (cut first, then fenced), and how
+ * many rows were withheld.
+ */
+function fenceContentRows<T extends Record<string, unknown>>(
+  rows: T[],
+  sourceOf: (row: T) => { sourceType: unknown; metadata: unknown },
+  prefixOf: (row: T, index: number) => string,
+  previewMax: number,
+): { rows: T[]; lines: string[]; withheld: number } {
+  const kept: T[] = [];
+  const lines: string[] = [];
+  let withheld = 0;
+  for (const row of rows) {
+    const source = sourceOf(row);
+    const fence: RowFence | null = rowFence({
+      id: row.id,
+      sourceType: source.sourceType,
+      metadata: source.metadata,
+    });
+    if (!fence) {
+      withheld += 1;
+      continue;
+    }
+    const content = asString(row.content, "");
+    const prefix = prefixOf(row, kept.length);
+    kept.push({
+      ...row,
+      content: fence.text(content),
+      ...("metadata" in row ? { metadata: fence.leaves(row.metadata) } : {}),
+    });
+    lines.push(
+      previewLine(prefix, fence.text(truncateContent(content, previewMax)), fence.fenced),
+    );
+  }
+  return { rows: kept, lines, withheld };
+}
+
+function withNote(text: string, withheld: number): string {
+  const note = withheldNote(withheld);
+  return note ? `${text}\n${note}` : text;
 }
 
 // ── MCP Server ────────────────────────────────────────────────────────────
@@ -189,13 +272,17 @@ server.registerTool(
           });
         }
 
-        const lines = rows.map((row, index) => {
-          const score = Number(row.rank ?? 0).toFixed(3);
-          return `${offset + index + 1}. [${score}] (${row.type}) #${row.id} ${truncateContent(row.content, 500)}`;
-        });
+        const fenced = fenceContentRows(
+          rows as unknown as Record<string, unknown>[],
+          (row) => ({ sourceType: row.source_type, metadata: row.metadata }),
+          (row, index) =>
+            `${offset + index + 1}. [${Number(row.rank ?? 0).toFixed(3)}] (${row.type}) #${row.id}`,
+          500,
+        );
 
-        return toolSuccess(lines.join("\n"), {
-          results: rows,
+        return toolSuccess(withNote(fenced.lines.join("\n"), fenced.withheld), {
+          results: fenced.rows,
+          ...(fenced.withheld > 0 && { withheld: fenced.withheld }),
           pagination: {
             total: totalCount,
             offset,
@@ -254,13 +341,29 @@ server.registerTool(
         return toolSuccess("No matches found.", { results: [] });
       }
 
-      const lines = rows.map((row, index) => {
-        const score = Number(row.similarity ?? 0).toFixed(3);
-        const type = asString(row.metadata?.type, row.type ?? "unknown");
-        return `${index + 1}. [${score}] (${type}) #${row.id} ${truncateContent(row.content, 500)}`;
-      });
+      // match_thoughts does not return source_type: read it by id.
+      const sources = await lookupSources(rows.map((row) => row.id));
+      const fenced = fenceContentRows(
+        rows as unknown as Record<string, unknown>[],
+        (row) => {
+          const found = sources.get(String(row.id));
+          return {
+            sourceType: found?.source_type,
+            metadata: found ? found.metadata : row.metadata,
+          };
+        },
+        (row, index) => {
+          const metadata = isRecord(row.metadata) ? row.metadata : {};
+          const type = asString(metadata.type, asString(row.type, "unknown"));
+          return `${index + 1}. [${Number(row.similarity ?? 0).toFixed(3)}] (${type}) #${row.id}`;
+        },
+        500,
+      );
 
-      return toolSuccess(lines.join("\n"), { results: rows });
+      return toolSuccess(withNote(fenced.lines.join("\n"), fenced.withheld), {
+        results: fenced.rows,
+        ...(fenced.withheld > 0 && { withheld: fenced.withheld }),
+      });
     } catch (error) {
       console.error("brain_search_thoughts failed", error);
       return toolFailure(String(error));
@@ -359,18 +462,22 @@ server.registerTool(
       const total = countRes.count ?? 0;
       const hasMore = offset + rows.length < total;
 
-      const text =
+      const fenced = fenceContentRows(
+        rows as unknown as Record<string, unknown>[],
+        (row) => ({ sourceType: row.source_type, metadata: row.metadata }),
+        (row, i) => `${offset + i + 1}. (${row.type}) #${row.id}`,
+        500,
+      );
+      const text = withNote(
         rows.length === 0
           ? "No thoughts found matching filters."
-          : rows
-              .map(
-                (row, i) =>
-                  `${offset + i + 1}. (${row.type}) #${row.id} ${truncateContent(row.content, 500)}`,
-              )
-              .join("\n");
+          : fenced.lines.join("\n"),
+        fenced.withheld,
+      );
 
       return toolSuccess(text, {
-        results: rows,
+        results: fenced.rows,
+        ...(fenced.withheld > 0 && { withheld: fenced.withheld }),
         pagination: { total, offset, limit, has_more: hasMore },
       });
     } catch (error) {
@@ -421,16 +528,29 @@ server.registerTool(
         return toolFailure("This thought is restricted.");
       }
 
+      const fence = rowFence({
+        id: row.id,
+        sourceType: row.source_type,
+        metadata: row.metadata,
+      });
+      if (!fence) {
+        return toolFailure(
+          `Thought #${id} withheld: no usable id to mark its quoted text.`,
+        );
+      }
+      const content = fence.text(asString(row.content, ""));
+      const metadata = fence.leaves(row.metadata);
+
       const lines = [
         `(${row.type}) #${row.id}`,
-        row.content,
+        content,
         `Importance: ${row.importance} | Quality: ${row.quality_score} | Sensitivity: ${row.sensitivity_tier}`,
         `Source: ${row.source_type || "unknown"} | Created: ${row.created_at}`,
       ];
 
       // Show provenance from metadata if available
-      const sources = row.metadata?.sources_seen;
-      const agents = row.metadata?.agents_seen;
+      const sources = metadata?.sources_seen;
+      const agents = metadata?.agents_seen;
       if (Array.isArray(sources) && sources.length > 0) {
         lines.push(`Sources seen: ${sources.join(", ")}`);
       }
@@ -438,7 +558,9 @@ server.registerTool(
         lines.push(`Agents seen: ${agents.join(", ")}`);
       }
 
-      return toolSuccess(lines.join("\n"), { thought: row });
+      return toolSuccess(lines.join("\n"), {
+        thought: { ...row, content, metadata },
+      });
     } catch (error) {
       console.error("get_thought failed", error);
       return toolFailure(String(error));
@@ -468,9 +590,10 @@ server.registerTool(
   async (params) => {
     try {
       const id = asUuid((params as Record<string, unknown>).id);
-      const content = asString(
-        (params as Record<string, unknown>).content,
-        "",
+      // Strip a quote fence echoed back from a read before anything else
+      // reads the content, so the stored text is the original.
+      const content = stripEchoedFence(
+        asString((params as Record<string, unknown>).content, ""),
       ).trim();
 
       if (!id) {
@@ -613,7 +736,9 @@ server.registerTool(
   async (params) => {
     try {
       const raw = params as Record<string, unknown>;
-      const content = asString(raw.content, "").trim();
+      // Strip a quote fence echoed back from a read before anything else
+      // reads the content, so the stored text is the original.
+      const content = stripEchoedFence(asString(raw.content, "")).trim();
       const source = asString(raw.source, "mcp").trim() || "mcp";
       const extraMetadata = isRecord(raw.metadata) ? raw.metadata : {};
 
@@ -644,6 +769,13 @@ server.registerTool(
           .maybeSingle();
 
         if (!existingError && existing) {
+          // The duplicate may be another source's thought: fence its
+          // metadata like any read (a withheld row returns no metadata).
+          const fence = rowFence({
+            id: existing.id,
+            sourceType: existing.source_type,
+            metadata: existing.metadata,
+          });
           return toolSuccess(
             `Duplicate of thought #${existing.id} (${existing.type}). No new capture.`,
             {
@@ -652,7 +784,7 @@ server.registerTool(
               content_fingerprint: existing.content_fingerprint,
               type: existing.type,
               sensitivity_tier: existing.sensitivity_tier,
-              metadata: existing.metadata,
+              metadata: fence ? fence.leaves(existing.metadata) : null,
             },
           );
         }
@@ -816,12 +948,18 @@ server.registerTool(
         return toolSuccess("No matches found.", { results: [] });
       }
 
-      const lines = rows.map((row, index) => {
-        const score = Number(row.rank ?? 0).toFixed(3);
-        return `${offset + index + 1}. [${score}] (${row.type}) #${row.id} ${truncateContent(row.content, 500)}`;
-      });
+      const fenced = fenceContentRows(
+        rows as unknown as Record<string, unknown>[],
+        (row) => ({ sourceType: row.source_type, metadata: row.metadata }),
+        (row, index) =>
+          `${offset + index + 1}. [${Number(row.rank ?? 0).toFixed(3)}] (${row.type}) #${row.id}`,
+        500,
+      );
 
-      return toolSuccess(lines.join("\n"), { results: rows });
+      return toolSuccess(withNote(fenced.lines.join("\n"), fenced.withheld), {
+        results: fenced.rows,
+        ...(fenced.withheld > 0 && { withheld: fenced.withheld }),
+      });
     } catch (error) {
       console.error("search_thoughts_text failed", error);
       return toolFailure(String(error));
@@ -963,14 +1101,51 @@ server.registerTool(
         );
       }
 
-      const lines = rows.map(
-        (row, index) =>
-          `${index + 1}. #${row.id} (${row.type}) ${truncateContent(asString(row.preview ?? row.content, ""), 300)}`,
-      );
+      // get_thought_connections returns neither source_type nor metadata:
+      // read them by id. preview, content and the shared topic/people
+      // strings are this row's text, so they share its fence.
+      const sources = await lookupSources(rows.map((row) => row.id));
+      const kept: Record<string, unknown>[] = [];
+      const lines: string[] = [];
+      let withheld = 0;
+      for (const row of rows) {
+        const found = sources.get(String(row.id));
+        const fence = rowFence({
+          id: row.id,
+          sourceType: found?.source_type,
+          metadata: found?.metadata,
+        });
+        if (!fence) {
+          withheld += 1;
+          continue;
+        }
+        const out: Record<string, unknown> = { ...row };
+        for (const key of ["preview", "content"]) {
+          if (typeof row[key] === "string") out[key] = fence.text(row[key] as string);
+        }
+        for (const key of ["shared_topics", "shared_people"]) {
+          if (key in row) out[key] = fence.leaves(row[key]);
+        }
+        lines.push(
+          previewLine(
+            `${kept.length + 1}. #${row.id} (${row.type})`,
+            fence.text(truncateContent(asString(row.preview ?? row.content, ""), 300)),
+            fence.fenced,
+          ),
+        );
+        kept.push(out);
+      }
 
       return toolSuccess(
-        `Found ${rows.length} related thought(s) for #${thoughtId}:\n${lines.join("\n")}`,
-        { results: rows, thought_id: thoughtId },
+        withNote(
+          `Found ${kept.length} related thought(s) for #${thoughtId}:\n${lines.join("\n")}`,
+          withheld,
+        ),
+        {
+          results: kept,
+          thought_id: thoughtId,
+          ...(withheld > 0 && { withheld }),
+        },
       );
     } catch (error) {
       console.error("related_thoughts failed", error);
@@ -1171,14 +1346,18 @@ server.registerTool(
         }
       }
 
+      // Entity names, aliases and metadata are extracted from thoughts of
+      // any source, so they come back fenced under entity:<id>.
       const results = entities.map((e: Record<string, unknown>) => ({
-        ...e,
+        ...entityLeaves(e, e.id),
         thought_count: countMap.get(e.id as number) ?? 0,
       }));
 
-      const lines = results.map(
-        (e: Record<string, unknown>) =>
-          `#${e.id} [${e.entity_type}] ${e.canonical_name} (${e.thought_count} thoughts, last seen ${e.last_seen_at})`,
+      const fenceOn = quoteFenceOn();
+      const lines = results.map((e: Record<string, unknown>) =>
+        fenceOn
+          ? `#${e.id} [${e.entity_type}] (${e.thought_count} thoughts, last seen ${e.last_seen_at})\n${e.canonical_name}`
+          : `#${e.id} [${e.entity_type}] ${e.canonical_name} (${e.thought_count} thoughts, last seen ${e.last_seen_at})`,
       );
 
       return toolSuccess(
@@ -1256,13 +1435,16 @@ server.registerTool(
       }
 
       let thoughts: Record<string, unknown>[] = [];
+      let withheld = 0;
       if (thoughtLinks && thoughtLinks.length > 0) {
         const thoughtIds = (
           thoughtLinks as Record<string, unknown>[]
         ).map((tl) => tl.thought_id as string);
         const { data: thoughtRows, error: tError } = await supabase
           .from("thoughts")
-          .select("id, content, type, created_at, sensitivity_tier")
+          .select(
+            "id, content, type, source_type, metadata, created_at, sensitivity_tier",
+          )
           .in("id", thoughtIds)
           .neq("sensitivity_tier", "restricted")
           .order("created_at", { ascending: false })
@@ -1278,16 +1460,26 @@ server.registerTool(
               tl.mention_role as string,
             );
           }
-          thoughts = (thoughtRows as Record<string, unknown>[]).map(
-            (t) => ({
+          for (const t of thoughtRows as Record<string, unknown>[]) {
+            const fence = rowFence({
               id: t.id,
-              content: truncateContent(asString(t.content, ""), 300),
+              sourceType: t.source_type,
+              metadata: t.metadata,
+            });
+            if (!fence) {
+              withheld += 1;
+              continue;
+            }
+            thoughts.push({
+              id: t.id,
+              // Cut first, then fence, so the cut never breaks the fence.
+              content: fence.text(truncateContent(asString(t.content, ""), 300)),
               type: t.type,
               created_at: t.created_at,
               mention_role:
                 roleMap.get(t.id as string) ?? "mentioned",
-            }),
-          );
+            });
+          }
         }
       }
 
@@ -1325,7 +1517,8 @@ server.registerTool(
         if (connEntities) {
           for (const ce of connEntities as Record<string, unknown>[]) {
             nameMap.set(ce.id as number, {
-              name: ce.canonical_name as string,
+              // Another entity's name: fenced under that entity's id.
+              name: entityLeaves(ce.canonical_name as string, ce.id),
               type: ce.entity_type as string,
             });
           }
@@ -1359,12 +1552,18 @@ server.registerTool(
         })),
       ];
 
-      const entityData = entity as Record<string, unknown>;
+      // The entity's own names and metadata: fenced under entity:<id>.
+      const rawEntity = entity as Record<string, unknown>;
+      const entityData = entityLeaves(rawEntity, rawEntity.id);
+      const fenceOn = quoteFenceOn();
       const summary = [
-        `Entity #${entityData.id}: ${entityData.canonical_name} [${entityData.entity_type}]`,
+        fenceOn
+          ? `Entity #${entityData.id} [${entityData.entity_type}]:\n${entityData.canonical_name}`
+          : `Entity #${entityData.id}: ${entityData.canonical_name} [${entityData.entity_type}]`,
         `Aliases: ${JSON.stringify(entityData.aliases)}`,
         `First seen: ${entityData.first_seen_at}, Last seen: ${entityData.last_seen_at}`,
         `Connected thoughts: ${thoughts.length}`,
+        ...(withheld > 0 ? [withheldNote(withheld)] : []),
         `Edges: ${edges.length}`,
       ];
 
@@ -1381,6 +1580,7 @@ server.registerTool(
         entity: entityData,
         thoughts,
         edges,
+        ...(withheld > 0 && { withheld }),
       });
     } catch (error) {
       console.error("entity_detail failed", error);
