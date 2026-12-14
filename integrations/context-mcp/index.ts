@@ -64,7 +64,6 @@ function failureOf(error: unknown) {
   return toolFailure(error instanceof Error ? error.message : String(error));
 }
 
-const READ_ONLY = { readOnlyHint: true } as const;
 const DAY_MS = 86_400_000;
 const HOUR_MS = 3_600_000;
 
@@ -110,7 +109,7 @@ server.registerTool(
     title: "What Changed",
     description:
       "What changed in your Open Brain in a window: thoughts created and thoughts updated, with counts by type and source and a capped list (oldest first). Give `since` as an ISO instant or a phrase such as 'yesterday' or 'last week', or `hours`. Read-only; no model call.",
-    annotations: READ_ONLY,
+    annotations: { readOnlyHint: true },
     inputSchema: {
       since: z.string().max(200).optional().describe(
         "ISO instant with offset (2026-12-13T09:00:00Z) or a time phrase ('yesterday', 'since monday'). Phrases need timezone or BRAIN_TIMEZONE.",
@@ -138,14 +137,20 @@ server.registerTool(
       let window: Window;
       let description: string;
       if (params.since && params.since.trim() !== "") {
-        ({ window, description } = windowFromText(params.since, zone, nowMs));
+        // "since yesterday" means from the start of yesterday up to now: keep the phrase's start
+        // and run the window to now (or to `until`), not to the phrase's own end.
+        const resolved = windowFromText(params.since, zone, nowMs);
+        window = { start: resolved.window.start, end: new Date(nowMs).toISOString() };
+        description = parseInstant(params.since) !== null
+          ? resolved.description
+          : `since ${resolved.window.start} (${resolved.description})`;
       } else {
         const hours = params.hours ?? 24;
         window = {
           start: new Date(nowMs - hours * HOUR_MS).toISOString(),
           end: new Date(nowMs).toISOString(),
         };
-        description = `the last ${hours} hour(s)`;
+        description = `in the last ${hours} hour(s)`;
       }
       if (params.until) {
         const until = parseInstant(params.until);
@@ -212,7 +217,7 @@ server.registerTool(
       const last = shown.at(-1);
 
       const head = [
-        `Changes in ${description} (${window.start} to ${window.end}; times in ${zoneLabel(zone)}).`,
+        `Changes ${description} (${window.start} to ${window.end}; times in ${zoneLabel(zone)}).`,
         breakdownLine("New thoughts", newCounts, columns),
         updCounts
           ? breakdownLine("Updated thoughts", updCounts, columns)
@@ -256,7 +261,7 @@ server.registerTool(
     title: "Chronicle",
     description:
       "A day's (or a window's) thoughts in time order, grouped by local day, with counts by type and source. Give `date` (YYYY-MM-DD), a `phrase` such as 'yesterday' or 'last week', or `start`/`end` ISO instants; default is today. Read-only; no model call.",
-    annotations: READ_ONLY,
+    annotations: { readOnlyHint: true },
     inputSchema: {
       date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/u).optional().describe("One local day, YYYY-MM-DD"),
       phrase: z.string().max(200).optional().describe(
@@ -398,7 +403,7 @@ server.registerTool(
     title: "Context Pack",
     description:
       "A start-of-session bundle that never exceeds its budget: thoughts on a topic (optional), recent decisions and tasks, and recent important thoughts. Give budget_chars or budget_tokens. Says what it left out. Read-only; no model call.",
-    annotations: READ_ONLY,
+    annotations: { readOnlyHint: true },
     inputSchema: {
       budget_chars: z.number().int().min(300).max(200_000).optional().describe(
         "Most characters of text returned (default 6000)",
