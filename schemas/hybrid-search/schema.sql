@@ -106,7 +106,6 @@ LANGUAGE plpgsql
 VOLATILE
 SECURITY INVOKER
 SET search_path = public, extensions, pg_temp
-SET hnsw.ef_search = 200
 AS $fn$
 #variable_conflict use_column
 DECLARE
@@ -129,6 +128,8 @@ DECLARE
   v_txt_scores   real[] := ARRAY[]::real[];
   v_all_ids      uuid[];
   v_superseders  jsonb := '{}'::jsonb;
+  v_ef_prev      text;
+  v_ef_set       boolean := false;
 BEGIN
   IF jsonb_typeof(v_filters) <> 'object' THEN
     RAISE EXCEPTION 'search_thoughts_hybrid: filters must be a JSON object';
@@ -146,9 +147,19 @@ BEGIN
   v_meta := v_filters - 'start_date' - 'end_date' - 'min_similarity'
                       - 'arm_depth' - 'ef_search' - 'exclude_restricted';
 
-  -- Scoped to this call: the SET clause above restores the caller's
-  -- value when the function returns.
-  PERFORM set_config('hnsw.ef_search', v_ef::text, true);
+  -- Tuning only. Raise hnsw.ef_search for this call and put the
+  -- caller's value back before returning. (A "SET hnsw.ef_search"
+  -- clause on the function itself cannot be used: on Supabase the
+  -- installing role is not a superuser and the setting may not be
+  -- registered yet, so CREATE FUNCTION would be refused.) If the
+  -- setting cannot be changed, the search runs with the current value.
+  v_ef_prev := current_setting('hnsw.ef_search', true);
+  BEGIN
+    PERFORM set_config('hnsw.ef_search', v_ef::text, true);
+    v_ef_set := true;
+  EXCEPTION WHEN OTHERS THEN
+    v_ef_set := false;
+  END;
 
   -- ---------------- vector arm ----------------
   -- The inner ORDER BY ... LIMIT is kept bare so the planner can use
@@ -208,6 +219,13 @@ BEGIN
 
   v_all_ids := ARRAY(SELECT DISTINCT x FROM unnest(v_vec_ids || v_txt_ids) AS x);
   IF cardinality(v_all_ids) = 0 THEN
+    IF v_ef_set THEN
+      BEGIN
+        PERFORM set_config('hnsw.ef_search', coalesce(v_ef_prev, '40'), true);
+      EXCEPTION WHEN OTHERS THEN
+        NULL;
+      END;
+    END IF;
     RETURN;
   END IF;
 
@@ -271,6 +289,15 @@ BEGIN
      AND lower(btrim(coalesce(t.metadata->>'sensitivity_tier', 'standard'))) <> 'restricted'
    ORDER BY s.final_score DESC, s.best_rank ASC, t.created_at DESC, t.id ASC
    LIMIT v_count;
+
+  -- RETURN QUERY has already run the query; restore the setting.
+  IF v_ef_set THEN
+    BEGIN
+      PERFORM set_config('hnsw.ef_search', coalesce(v_ef_prev, '40'), true);
+    EXCEPTION WHEN OTHERS THEN
+      NULL;
+    END;
+  END IF;
 END;
 $fn$;
 

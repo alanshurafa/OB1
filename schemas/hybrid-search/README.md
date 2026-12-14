@@ -99,7 +99,7 @@ Returned columns: `id`, `content`, `type`, `source_type`, `importance`, `sensiti
 
 ### The `hnsw.ef_search` setting
 
-An HNSW index scan returns at most `hnsw.ef_search` rows (pgvector's default is 40), and filters such as dates, metadata and the restricted rule are applied after the scan. With the default, the vector arm could silently return fewer rows than `arm_depth`. The function sets `hnsw.ef_search` to 200 for the duration of each call (never below `arm_depth`), and the caller's own value comes back when the call returns.
+An HNSW index scan returns at most `hnsw.ef_search` rows (pgvector's default is 40), and filters such as dates, metadata and the restricted rule are applied after the scan. With the default, the vector arm could silently return fewer rows than `arm_depth`. At the start of each call the function raises `hnsw.ef_search` to 200 (never below `arm_depth`) with `set_config(..., true)`, and puts the previous value back before it returns. This is done inside the body rather than as a `SET` clause on the function, because Supabase refuses that clause when the installing role is not a superuser. The setting is tuning only. If a role is not allowed to change it, the search still runs with the session's current value and does not fail.
 
 Trade-off: a higher value means better recall, especially with selective filters, but each vector search does more work, roughly in proportion to the value. Lower it per call with `{"ef_search": 64}` if latency matters more than recall. On pgvector 0.8 or later, `SET hnsw.iterative_scan = relaxed_order` in your session also helps heavily filtered searches; the function does not set it because older pgvector versions reject the setting.
 
