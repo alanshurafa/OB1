@@ -218,3 +218,5 @@ Running the command again is the supported way to add a surface or recover from 
 ## More from Nate
 
 Open Brain is built in the open by Nate B. Jones — more practical systems like this on his [Substack](https://substack.com/@natesnewsletter) and at [natebjones.com](https://natebjones.com).
+
+<!-- label check probe -->
