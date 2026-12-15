@@ -418,6 +418,11 @@ async function textSearch(body: z.infer<typeof searchSchema>) {
   };
 }
 
+// text-embedding-3-small rejects input over 8,191 tokens, which long transcripts
+// pass at roughly 30 KB. Embed the first 8,000 characters, the cap the other OB1
+// integrations use; the full content is still stored.
+const MAX_EMBEDDING_CHARS = 8000;
+
 async function createThought(body: z.infer<typeof captureSchema>) {
   const content = body.content.trim();
   const extracted = body.metadata ? body.metadata : await extractMetadata(content);
@@ -431,7 +436,7 @@ async function createThought(body: z.infer<typeof captureSchema>) {
   };
 
   const [embedding, upsert] = await Promise.all([
-    getEmbedding(content),
+    getEmbedding(content.slice(0, MAX_EMBEDDING_CHARS)),
     supabase.rpc("upsert_thought", {
       p_content: content,
       p_payload: { metadata },
@@ -476,6 +481,10 @@ async function createThought(body: z.infer<typeof captureSchema>) {
 const app = new Hono();
 
 app.options("*", (c) => c.text("ok", 200, corsHeaders));
+
+// Routes without their own try/catch (such as /ingest) would otherwise fail
+// with Hono's plain-text 500; answer in JSON like the rest of the API.
+app.onError((err, c) => c.json({ error: err.message || "Internal error" }, 500, corsHeaders));
 
 app.use("*", async (c, next) => {
   if (!auth(c)) return c.json({ error: "Invalid or missing access key" }, 401, corsHeaders);
@@ -526,7 +535,7 @@ app.put("/thought/:id", async (c) => {
     const update: Record<string, unknown> = { metadata };
     if (parsed.data.content !== undefined) {
       update.content = parsed.data.content;
-      update.embedding = await getEmbedding(parsed.data.content);
+      update.embedding = await getEmbedding(parsed.data.content.slice(0, MAX_EMBEDDING_CHARS));
     }
     if (parsed.data.type !== undefined) update.type = parsed.data.type;
     if (parsed.data.importance !== undefined) update.importance = parsed.data.importance;
