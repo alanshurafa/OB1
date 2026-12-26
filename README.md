@@ -23,32 +23,32 @@ Never built an Open Brain? Start here:
 
 ## Recent Contributions
 
-The 20 most recent merged PRs. This list is generated from GitHub and refreshes daily. Last updated: 2026-08-30.
+The 20 most recent merged PRs. This list is generated from GitHub and refreshes daily. Last updated: 2026-12-26.
 
 <!-- recent-contributions:start -->
 
 | Contribution | What changed | Creator |
 | ------------ | ------------ | ------- |
-| [Refresh README recent contributions](README.md) | Refresh README recent contributions. | [@github-actions[bot]](https://github.com/github-actions[bot]) |
-| [Add deploy-pages workflow for openbrain.fyi](.github/workflows/deploy-pages.yml) | Adds deploy-pages workflow for openbrain.fyi. | [@snapsynapse](https://github.com/snapsynapse) |
-| [Google Activity import: include Gemini answers from safeHtmlItem](recipes/google-activity-import/) | Google Activity import: include Gemini answers from safeHtmlItem. | [@araece](https://github.com/araece) |
-| [Repo-learning-coach: load .env via dotenv + fix research frontmatter](recipes/repo-learning-coach/) | Repo-learning-coach: load .env via dotenv + fix research frontmatter. | [@eazene](https://github.com/eazene) |
-| [Provenance-chains: fix eval.mjs default model (dated id 404s on OpenRouter)](recipes/provenance-chains/) | Provenance-chains: fix eval.mjs default model (dated id 404s on OpenRouter). | [@eazene](https://github.com/eazene) |
-| [Fix editorial-policy auditor JSON parse under claude-haiku-4-5](recipes/editorial-policy/) | Fixes editorial-policy auditor JSON parse under claude-haiku-4-5. | [@eazene](https://github.com/eazene) |
-| [Fix add_household_item storing details as an escaped JSON string](extensions/household-knowledge/) | Fixes add_household_item storing details as an escaped JSON string. | [@hannahgwilson](https://github.com/hannahgwilson) |
-| [Thought work claims for parallel workers](schemas/thought-work-claims/) | Thought work claims for parallel workers. | [@alanshurafa](https://github.com/alanshurafa) |
-| [Authorship edges — speaker attribution + self author edges](recipes/authorship-edges/) | Authorship edges — speaker attribution + self author edges. | [@alanshurafa](https://github.com/alanshurafa) |
-| [Add capture_derived_thought MCP tool to provenance-chains](recipes/provenance-chains/) | Adds capture_derived_thought MCP tool to provenance-chains. | [@eazene](https://github.com/eazene) |
-| [Add updating-thoughts and deleting-thoughts skill packs](skills/deleting-thoughts/) | Adds updating-thoughts and deleting-thoughts skill packs. | [@eazene](https://github.com/eazene) |
-| [Report the real cause when all LLM providers fail](integrations/entity-extraction-worker/) | Report the real cause when all LLM providers fail. | [@sjgold](https://github.com/sjgold) |
-| [Content-fingerprint-dedup: add write-time fingerprint trigger](recipes/content-fingerprint-dedup/) | Content-fingerprint-dedup: add write-time fingerprint trigger. | [@eazene](https://github.com/eazene) |
-| [Fix readwise-import against content_fingerprint unique index](recipes/readwise-import/) | Fixes readwise-import against content_fingerprint unique index. | [@eazene](https://github.com/eazene) |
-| [Persistent wiki pages](schemas/wiki-pages/) | Persistent wiki pages. | [@alanshurafa](https://github.com/alanshurafa) |
-| [Fix update-thought-mcp deploy-blocking bugs](integrations/update-thought-mcp/) | Fixes update-thought-mcp deploy-blocking bugs. | [@eazene](https://github.com/eazene) |
-| [Reject non-POST MCP requests with 405 to prevent GET handshake hang](integrations/kubernetes-deployment/) | Reject non-POST MCP requests with 405 to prevent GET handshake hang. | [@jcpoyser](https://github.com/jcpoyser) |
-| [Fix ob-graph MCP GET route causing SSE reconnect storm](recipes/ob-graph/) | Fixes ob-graph MCP GET route causing SSE reconnect storm. | [@eazene](https://github.com/eazene) |
-| [Fix UUID id pagination in thought-enrichment backfills](recipes/thought-enrichment/) | Fixes UUID id pagination in thought-enrichment backfills. | [@themacmarketer](https://github.com/themacmarketer) |
-| [Fix double-encoded metadata writes in thought-enrichment](recipes/thought-enrichment/) | Fixes double-encoded metadata writes in thought-enrichment. | [@jebontheside](https://github.com/jebontheside) |
+| [Run the label check on pull_request so it reports again](.github/workflows/auto-label.yml) | Run the label check on pull_request so it reports again. | [@alanshurafa](https://github.com/alanshurafa) |
+| [Beta-test the label check fix on the fork](.github/workflows/auto-label.yml) | Beta-test the label check fix on the fork. | [@alanshurafa](https://github.com/alanshurafa) |
+| [Brain-bootstrap: install the protected server](recipes/brain-bootstrap/) | Brain-bootstrap: install the protected server. | [@alanshurafa](https://github.com/alanshurafa) |
+| [Session context tools](integrations/context-mcp/) | Session context tools. | [@alanshurafa](https://github.com/alanshurafa) |
+| [Enhanced-mcp: fused search, time phrases, corrections](integrations/enhanced-mcp/) | Enhanced-mcp: fused search, time phrases, corrections. | [@alanshurafa](https://github.com/alanshurafa) |
+| [Deleting-thoughts: describe tombstone mode](skills/deleting-thoughts/) | Deleting-thoughts: describe tombstone mode. | [@alanshurafa](https://github.com/alanshurafa) |
+| [Delete-thought-mcp: constant-time access-key compare](integrations/delete-thought-mcp/) | Delete-thought-mcp: constant-time access-key compare. | [@alanshurafa](https://github.com/alanshurafa) |
+| [Delete-thought-mcp: tombstone on delete](integrations/delete-thought-mcp/) | Delete-thought-mcp: tombstone on delete. | [@alanshurafa](https://github.com/alanshurafa) |
+| [Enhanced-mcp: stronger secret detection](integrations/enhanced-mcp/) | Enhanced-mcp: stronger secret detection. | [@alanshurafa](https://github.com/alanshurafa) |
+| [Thought tombstones](schemas/thought-tombstones/) | Thought tombstones. | [@alanshurafa](https://github.com/alanshurafa) |
+| [Enhanced-mcp: fence retrieved text](integrations/enhanced-mcp/) | Enhanced-mcp: fence retrieved text. | [@alanshurafa](https://github.com/alanshurafa) |
+| [Fused hybrid search](schemas/hybrid-search/) | Fused hybrid search. | [@alanshurafa](https://github.com/alanshurafa) |
+| [Secret detection and redaction](recipes/secret-detection/) | Secret detection and redaction. | [@alanshurafa](https://github.com/alanshurafa) |
+| [Open-brain-rest: constant-time access-key compare](integrations/open-brain-rest/) | Open-brain-rest: constant-time access-key compare. | [@alanshurafa](https://github.com/alanshurafa) |
+| [Update-thought-mcp: constant-time access-key compare](integrations/update-thought-mcp/) | Update-thought-mcp: constant-time access-key compare. | [@alanshurafa](https://github.com/alanshurafa) |
+| [Wiki-mcp: constant-time access-key compare](integrations/wiki-mcp/) | Wiki-mcp: constant-time access-key compare. | [@alanshurafa](https://github.com/alanshurafa) |
+| [Crm-mcp: constant-time access-key compare](integrations/crm-mcp/) | Crm-mcp: constant-time access-key compare. | [@alanshurafa](https://github.com/alanshurafa) |
+| [Correction ordering](recipes/correction-ordering/) | Correction ordering. | [@alanshurafa](https://github.com/alanshurafa) |
+| [Time-phrase resolver](recipes/time-phrases/) | Time-phrase resolver. | [@alanshurafa](https://github.com/alanshurafa) |
+| [Quote fence for retrieved text](recipes/quote-fence/) | Quote fence for retrieved text. | [@alanshurafa](https://github.com/alanshurafa) |
 
 <!-- recent-contributions:end -->
 
